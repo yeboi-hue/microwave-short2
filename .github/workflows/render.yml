@@ -1,0 +1,433 @@
+name: Render Microwave Short (ZIP Upload, Parallel, Quality Preserved)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "microwave-short-project.zip"
+      - ".github/workflows/render.yml"
+  workflow_dispatch:
+    inputs:
+      chunks:
+        description: "Parallel frame chunks"
+        type: choice
+        options: ["12", "16", "20"]
+        required: true
+        default: "12"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: microwave-short-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_ZIP: microwave-short-project.zip
+  PROJECT_DIR: .render-work/microwave-short
+  FRAME_RATE: "30"
+  TOTAL_FRAMES: "1800"
+  OUTPUT_SCALE: "1.3333"
+  VIDEO_CRF: "16"
+  RENDER_CONCURRENCY: "2"
+
+jobs:
+  verify-source:
+    name: Extract ZIP, install dependencies and type-check (no render)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$PROJECT_ZIP" || { echo "Missing $PROJECT_ZIP in repository root."; exit 1; }
+          mkdir -p .render-work
+          unzip -q "$PROJECT_ZIP" -d .render-work
+          test -s "$PROJECT_DIR/package.json" || { echo "ZIP must contain microwave-short/package.json."; exit 1; }
+          test -s "$PROJECT_DIR/src/index.ts"
+          test -s "$PROJECT_DIR/src/Root.tsx"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install project dependencies
+        working-directory: .render-work/microwave-short
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript source verification (no rendering)
+        working-directory: .render-work/microwave-short
+        run: npm run typecheck
+
+  prepare:
+    name: Generate narration, captions and original audio mix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      total_frames: ${{ steps.timing.outputs.total_frames }}
+      chunk_matrix: ${{ steps.matrix.outputs.chunk_matrix }}
+      chunk_count: ${{ steps.matrix.outputs.chunk_count }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$PROJECT_ZIP" || { echo "Missing $PROJECT_ZIP in repository root."; exit 1; }
+          mkdir -p .render-work
+          unzip -q "$PROJECT_ZIP" -d .render-work
+          test -s "$PROJECT_DIR/scripts/make_audio.py"
+          test -s "$PROJECT_DIR/scripts/generate_audio.py"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install audio tools and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg espeak-ng
+          python -m pip install --upgrade pip
+          python -m pip install edge-tts numpy
+          ffmpeg -version | head -n 1
+
+      - name: Generate narration and exact word-boundary captions
+        working-directory: .render-work/microwave-short
+        run: python scripts/make_audio.py
+
+      - name: Generate original score, synchronized sound effects and master WAV
+        working-directory: .render-work/microwave-short
+        run: python scripts/generate_audio.py
+
+      - name: Validate prepared media and locked 30 FPS timeline
+        id: timing
+        working-directory: .render-work/microwave-short
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s public/narration.wav
+          test -s public/master.wav
+          test -s public/timing.json
+          test -s public/words.json
+          python - <<'PY'
+          import json
+          import wave
+          from pathlib import Path
+          timing = json.loads(Path("public/timing.json").read_text(encoding="utf-8"))
+          if timing.get("fps") != 30 or timing.get("total") != 1800:
+              raise SystemExit("Expected a 30 FPS / 1,800-frame timeline.")
+          if not timing.get("words"):
+              raise SystemExit("Word timing is empty; synchronized captions cannot be prepared.")
+          with wave.open("public/master.wav", "rb") as wav:
+              duration = wav.getnframes() / wav.getframerate()
+              if wav.getframerate() != 48000 or wav.getnchannels() != 2 or abs(duration - 60) > 0.002:
+                  raise SystemExit(f"Master WAV must be 48 kHz stereo / 60 seconds; got {duration:.3f}s.")
+          print(f"Validated {len(timing['words'])} timed words, 1,800 frames and {duration:.2f}s of master audio.")
+          PY
+          echo "total_frames=1800" >> "$GITHUB_OUTPUT"
+
+      - name: Create parallel render matrix
+        id: matrix
+        env:
+          REQUESTED_CHUNKS: ${{ inputs.chunks || '12' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$REQUESTED_CHUNKS" in 12|16|20) ;; *) echo "Chunk count must be 12, 16 or 20."; exit 1 ;; esac
+          MATRIX="$(python -c 'import json, os; print(json.dumps(list(range(int(os.environ["REQUESTED_CHUNKS"])))) )')"
+          echo "chunk_count=$REQUESTED_CHUNKS" >> "$GITHUB_OUTPUT"
+          echo "chunk_matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+      - name: Upload prepared audio and timing
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-media
+          path: |
+            .render-work/microwave-short/public/master.wav
+            .render-work/microwave-short/public/narration.wav
+            .render-work/microwave-short/public/music.wav
+            .render-work/microwave-short/public/sfx.wav
+            .render-work/microwave-short/public/timing.json
+            .render-work/microwave-short/public/words.json
+            .render-work/microwave-short/public/narration.txt
+          if-no-files-found: error
+          retention-days: 2
+
+  render-chunks:
+    name: Render frame chunk ${{ matrix.chunk }}
+    needs: [prepare, verify-source]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJSON(needs.prepare.outputs.chunk_matrix) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$PROJECT_ZIP" || { echo "Missing $PROJECT_ZIP in repository root."; exit 1; }
+          mkdir -p .render-work
+          unzip -q "$PROJECT_ZIP" -d .render-work
+          test -s "$PROJECT_DIR/package.json"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node20-microwave-remotion-4.0.290-v1
+          restore-keys: |
+            ${{ runner.os }}-node20-microwave-
+            ${{ runner.os }}-node20-
+
+      - name: Cache Remotion browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/remotion
+          key: ${{ runner.os }}-remotion-browser-4.0.290-v1
+          restore-keys: |
+            ${{ runner.os }}-remotion-browser-
+
+      - name: Install Chromium system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libnss3 libdbus-1-3 libatk1.0-0 libasound2t64 libxrandr2 \
+            libxkbcommon-dev libxfixes3 libxcomposite1 libxdamage1 libatk-bridge2.0-0 \
+            libpango-1.0-0 libcairo2 libcups2 libgbm1
+
+      - name: Install project dependencies
+        working-directory: .render-work/microwave-short
+        run: npm install --no-audit --no-fund
+
+      - name: Download prepared narration, master audio and captions
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-media
+          path: prepared-media
+
+      - name: Place prepared files in project public folder
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_DIR/public"
+          cp prepared-media/master.wav "$PROJECT_DIR/public/master.wav"
+          cp prepared-media/narration.wav "$PROJECT_DIR/public/narration.wav"
+          cp prepared-media/timing.json "$PROJECT_DIR/public/timing.json"
+          cp prepared-media/words.json "$PROJECT_DIR/public/words.json"
+          cp prepared-media/narration.txt "$PROJECT_DIR/public/narration.txt"
+
+      - name: Ensure Remotion browser
+        working-directory: .render-work/microwave-short
+        run: npx remotion browser ensure
+
+      - name: Render exact inclusive frame range as silent H.264 chunk
+        working-directory: .render-work/microwave-short
+        env:
+          TOTAL: ${{ needs.prepare.outputs.total_frames }}
+          CHUNK_COUNT: ${{ needs.prepare.outputs.chunk_count }}
+          CHUNK_INDEX: ${{ matrix.chunk }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          START_FRAME=$(( CHUNK_INDEX * TOTAL / CHUNK_COUNT ))
+          END_FRAME=$(( (CHUNK_INDEX + 1) * TOTAL / CHUNK_COUNT - 1 ))
+          if [ "$START_FRAME" -gt "$END_FRAME" ]; then echo "Empty chunk range"; exit 1; fi
+          printf -v CHUNK_NAME "chunk-%02d.mp4" "$CHUNK_INDEX"
+          mkdir -p out/chunks
+          echo "Rendering chunk ${CHUNK_INDEX}: frames ${START_FRAME}-${END_FRAME}"
+          npx remotion render src/index.ts MicrowaveShort "out/chunks/$CHUNK_NAME" \
+            --frames="$START_FRAME-$END_FRAME" \
+            --muted \
+            --codec h264 \
+            --crf "$VIDEO_CRF" \
+            --gl=swangle \
+            --concurrency="$RENDER_CONCURRENCY" \
+            --timeout=360000 \
+            --scale="$OUTPUT_SCALE"
+
+      - name: Verify chunk frame count before upload
+        working-directory: .render-work/microwave-short
+        env:
+          CHUNK_INDEX: ${{ matrix.chunk }}
+          CHUNK_COUNT: ${{ needs.prepare.outputs.chunk_count }}
+          TOTAL: ${{ needs.prepare.outputs.total_frames }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          START=$(( CHUNK_INDEX * TOTAL / CHUNK_COUNT ))
+          END=$(( (CHUNK_INDEX + 1) * TOTAL / CHUNK_COUNT - 1 ))
+          EXPECTED=$(( END - START + 1 ))
+          FILE="out/chunks/chunk-$(printf '%02d' "$CHUNK_INDEX").mp4"
+          ACTUAL="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$FILE" | head -n1)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then echo "Chunk frame mismatch: expected $EXPECTED, got $ACTUAL"; exit 1; fi
+          mkdir -p chunk-output
+          cp "$FILE" chunk-output/
+
+      - name: Upload rendered video-only chunk
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: .render-work/microwave-short/chunk-output/chunk-*.mp4
+          if-no-files-found: error
+          retention-days: 2
+
+  assemble:
+    name: Validate chunks, assemble MP4 and attach audio once
+    needs: [prepare, render-chunks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Download prepared audio and timing
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-media
+          path: prepared-media
+
+      - name: Download all rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Validate chunk sequence and exact full frame coverage
+        env:
+          TOTAL: ${{ needs.prepare.outputs.total_frames }}
+          CHUNK_COUNT: ${{ needs.prepare.outputs.chunk_count }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assembly
+          python - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          total = int(os.environ["TOTAL"])
+          count = int(os.environ["CHUNK_COUNT"])
+          timing = json.loads(Path("prepared-media/timing.json").read_text(encoding="utf-8"))
+          if timing.get("fps") != 30 or timing.get("total") != total:
+              raise SystemExit("Prepared timing metadata does not match the render job.")
+          files = []
+          for path in Path("chunks").glob("chunk-*.mp4"):
+              match = re.fullmatch(r"chunk-(\d+)\.mp4", path.name)
+              if match:
+                  files.append((int(match.group(1)), path))
+          files.sort(key=lambda item: item[0])
+          if [index for index, _ in files] != list(range(count)):
+              raise SystemExit(f"Missing, duplicated or out-of-order chunks: {[index for index, _ in files]}")
+          frame_sum = 0
+          concat = []
+          report = ["MICROWAVE SHORT ASSEMBLY REPORT", f"Expected frame total: {total}", f"Chunk count: {count}"]
+          for index, path in files:
+              start = index * total // count
+              end = (index + 1) * total // count - 1
+              expected = end - start + 1
+              result = subprocess.run([
+                  "ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+                  "-show_entries", "stream=codec_name,width,height,r_frame_rate,nb_read_frames",
+                  "-of", "json", str(path)
+              ], check=True, text=True, capture_output=True)
+              streams = json.loads(result.stdout).get("streams", [])
+              if len(streams) != 1:
+                  raise SystemExit(f"{path.name}: expected one video stream.")
+              stream = streams[0]
+              actual = int(stream.get("nb_read_frames", 0))
+              if actual != expected:
+                  raise SystemExit(f"{path.name}: expected {expected} frames, got {actual}.")
+              if (int(stream.get("width", 0)), int(stream.get("height", 0))) != (1440, 2560):
+                  raise SystemExit(f"{path.name}: wrong output dimensions.")
+              if stream.get("codec_name") != "h264" or stream.get("r_frame_rate") != "30/1":
+                  raise SystemExit(f"{path.name}: codec or frame rate mismatch.")
+              frame_sum += actual
+              concat.append(f"file '{path.resolve().as_posix()}'")
+              report.append(f"{path.name}: {actual} frames, range {start}-{end}, 1440x2560, 30 fps, H.264")
+          if frame_sum != total:
+              raise SystemExit(f"Total chunk frames {frame_sum} != {total}.")
+          Path("assembly/chunks.txt").write_text("\n".join(concat) + "\n", encoding="utf-8")
+          Path("assembly/report.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+          print(f"Verified {count} chunks cover exactly {frame_sum} frames.")
+          PY
+
+      - name: Concatenate video chunks without re-encoding
+        run: |
+          set -euo pipefail
+          ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i assembly/chunks.txt \
+            -map 0:v:0 -c:v copy -an -movflags +faststart assembly/video-only.mp4
+
+      - name: Attach the complete 60-second master audio exactly once
+        run: |
+          set -euo pipefail
+          ffmpeg -y -hide_banner -loglevel error \
+            -i assembly/video-only.mp4 -i prepared-media/master.wav \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy -c:a aac -b:a 320k -ar 48000 \
+            -af apad -t 60 -movflags +faststart \
+            out-microwave-short.mp4
+
+      - name: Verify final MP4 resolution, frame rate, frame count and audio
+        run: |
+          set -euo pipefail
+          ffprobe -v error -count_frames \
+            -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,sample_rate,channels,duration:format=duration,size \
+            -of json out-microwave-short.mp4 > assembly/final-probe.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("assembly/final-probe.json").read_text(encoding="utf-8"))
+          streams = data.get("streams", [])
+          video = [stream for stream in streams if stream.get("codec_type") == "video"]
+          audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
+          if len(video) != 1 or len(audio) != 1:
+              raise SystemExit(f"Expected exactly one video and one audio stream; found {len(video)} / {len(audio)}.")
+          v, a = video[0], audio[0]
+          checks = {
+              "H.264 video": v.get("codec_name") == "h264",
+              "1440x2560 output": (int(v.get("width", 0)), int(v.get("height", 0))) == (1440, 2560),
+              "30 FPS": v.get("r_frame_rate") == "30/1",
+              "1,800 frames": int(v.get("nb_read_frames", 0)) == 1800,
+              "AAC audio": a.get("codec_name") == "aac",
+              "48 kHz audio": a.get("sample_rate") == "48000",
+          }
+          for name, passed in checks.items():
+              print(f"{name}: {'PASS' if passed else 'FAIL'}")
+          if not all(checks.values()):
+              raise SystemExit("Final MP4 failed media verification.")
+          duration = float(v.get("duration", 0))
+          if abs(duration - 60.0) > 0.1:
+              raise SystemExit(f"Video duration is {duration:.3f}s, expected 60s.")
+          with Path("assembly/report.txt").open("a", encoding="utf-8") as report:
+              report.write("\nFINAL VIDEO CHECKS: PASS\n1440x2560, 30 fps, H.264, 1,800 frames / 60 seconds\nExactly one AAC audio stream, 48 kHz\n")
+          print(f"Verified final video stream duration: {duration:.3f}s")
+          PY
+
+      - name: Upload finished MP4 artifact and verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: microwave-short-final-mp4
+          path: |
+            out-microwave-short.mp4
+            assembly/report.txt
+          if-no-files-found: error
+          retention-days: 30
+          
